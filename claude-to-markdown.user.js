@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         Claude to Markdown
 // @namespace    https://github.com/Aiuanyu/GeminiChat2MD
-// @version      0.11.0
+// @version      0.12.0
 // @description  Converts a Claude chat conversation into a Markdown file.
 // @author       Aiuanyu
 // @match        https://claude.ai/chat/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
 // @license      MIT
+// @history      0.12.0 2026-12-02 - Added local Unified Dashboard (127.0.0.1:18765) archive status detection to show exported/update state on the floating button.
 // @history      0.11.0 2026-11-27 - Automatically convert Obsidian note URLs (obsidian:// and file://.../Obsidian/<vault>/...) to [[wikilinks]] outside frontmatter and code blocks.
 // @history      0.10.1 2026-11-16 - Aligned h2 turn format (👤/🤖 emojis, <sup>YYYYMMDD H:MM +08:00</sup> timestamp line) and 💭 Thinking block across Claude, Claude Code, and AgyChat2MD.
 // @history      0.10.0 2026-11-15 - Added per-message UTC+8 timestamps and AI model metadata in API extraction (preserving turn numbering).
@@ -27,9 +29,11 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '0.11.0';
+    const SCRIPT_VERSION = '0.12.0';
+    const LOCAL_ARCHIVE_API = 'http://127.0.0.1:18765/api/archive-status';
 
     function addStyles() {
+        if (document.getElementById('claude-to-md-styles')) return;
         const css = `
             .download-markdown-button {
                 position: fixed;
@@ -41,19 +45,36 @@
                 border-radius: 50%;
                 width: 60px;
                 height: 60px;
-                font-size: 24px;
+                font-size: 20px;
+                font-weight: 700;
                 cursor: pointer;
                 box-shadow: 0 4px 8px rgba(0,0,0,0.2);
                 z-index: 10000;
                 display: flex;
                 align-items: center;
                 justify-content: center;
+                transition: background-color 0.2s, transform 0.1s;
             }
             .download-markdown-button:hover {
                 background-color: #185abc;
             }
+            .download-markdown-button.archive-latest {
+                background-color: #15803d;
+                font-size: 15px;
+            }
+            .download-markdown-button.archive-latest:hover {
+                background-color: #166534;
+            }
+            .download-markdown-button.archive-update {
+                background-color: #d97706;
+                font-size: 15px;
+            }
+            .download-markdown-button.archive-update:hover {
+                background-color: #b45309;
+            }
         `;
         const styleSheet = document.createElement("style");
+        styleSheet.id = 'claude-to-md-styles';
         styleSheet.innerText = css;
         document.head.appendChild(styleSheet);
     }
@@ -66,6 +87,107 @@
         button.className = "download-markdown-button";
         button.onclick = downloadMarkdown;
         document.body.appendChild(button);
+        scheduleArchiveCheck(true);
+    }
+
+    function queryLocalArchive(params) {
+        return new Promise((resolve) => {
+            if (typeof GM_xmlhttpRequest !== 'function') {
+                resolve(null);
+                return;
+            }
+            const qs = new URLSearchParams(params);
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: `${LOCAL_ARCHIVE_API}?${qs.toString()}`,
+                timeout: 1500,
+                onload: (res) => {
+                    try {
+                        resolve(res.status === 200 ? JSON.parse(res.responseText) : null);
+                    } catch (_) {
+                        resolve(null);
+                    }
+                },
+                onerror: () => resolve(null),
+                ontimeout: () => resolve(null)
+            });
+        });
+    }
+
+    function applyButtonArchiveState(statusInfo) {
+        const button = document.querySelector('.download-markdown-button');
+        if (!button || button.style.pointerEvents === 'none') return;
+        button.classList.remove('archive-latest', 'archive-update');
+        if (!statusInfo || !statusInfo.exists) {
+            button.innerText = 'MD';
+            button.title = 'Download as Markdown';
+            return;
+        }
+        if (statusInfo.status === 'update') {
+            button.classList.add('archive-update');
+            button.innerText = '↻ MD';
+            button.title = `對話有更新（已存：${statusInfo.file} @ ${statusInfo.saved_time}），點擊重新匯出`;
+        } else {
+            button.classList.add('archive-latest');
+            button.innerText = '✓ MD';
+            button.title = `已匯出最新（${statusInfo.file} @ ${statusInfo.saved_time}），點擊可重新匯出`;
+        }
+    }
+
+    let lastCheckedHref = '';
+    let archiveCheckTimer = null;
+
+    async function fetchChatUpdatedAt(chatId) {
+        let orgId = localStorage.getItem('lastActiveOrg');
+        if (!orgId) {
+            try {
+                const orgRes = await fetch('/api/organizations', { credentials: 'include' });
+                if (orgRes.ok) {
+                    const orgs = await orgRes.json();
+                    if (Array.isArray(orgs) && orgs.length > 0) orgId = orgs[0].uuid;
+                }
+            } catch (_) {}
+        }
+        if (!orgId) return '';
+        try {
+            const convRes = await fetch(`/api/organizations/${orgId}/chat_conversations/${chatId}?tree=False`, { credentials: 'include' });
+            if (convRes.ok) {
+                const data = await convRes.json();
+                return data && data.updated_at ? String(data.updated_at) : '';
+            }
+        } catch (_) {}
+        return '';
+    }
+
+    async function syncArchiveBadge(refresh = false) {
+        const chatId = getChatId();
+        if (!chatId) {
+            applyButtonArchiveState(null);
+            return;
+        }
+        const first = await queryLocalArchive({ platform: 'claude', id: chatId, refresh: refresh ? '1' : '0' });
+        if (!first || !first.archive_configured) return;
+        if (!first.exists) {
+            applyButtonArchiveState(first);
+            return;
+        }
+        const updatedAt = await fetchChatUpdatedAt(chatId);
+        if (updatedAt) {
+            const second = await queryLocalArchive({ platform: 'claude', id: chatId, updated_at: updatedAt, refresh: refresh ? '1' : '0' });
+            if (second) {
+                applyButtonArchiveState(second);
+                return;
+            }
+        }
+        applyButtonArchiveState(first);
+    }
+
+    function scheduleArchiveCheck(immediate = false, refresh = false) {
+        if (archiveCheckTimer) clearTimeout(archiveCheckTimer);
+        archiveCheckTimer = setTimeout(() => {
+            lastCheckedHref = location.href;
+            syncArchiveBadge(refresh);
+        }, immediate ? 400 : 1200);
     }
 
     function parseTitleFromAriaLabel(label) {
@@ -853,8 +975,15 @@ tags:
                 button.innerText = originalText;
                 button.style.pointerEvents = 'auto';
             }
+            setTimeout(() => syncArchiveBadge(true), 2500);
         }
     }
+
+    setInterval(() => {
+        if (location.href !== lastCheckedHref) {
+            scheduleArchiveCheck(true);
+        }
+    }, 2000);
 
     // Run the script
     const observer = new MutationObserver((mutations, obs) => {

@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         Claude Code Web to Markdown
 // @namespace    https://github.com/Aiuanyu/GeminiChat2MD
-// @version      0.5.0
+// @version      0.6.0
 // @description  Converts a Claude Code Web chat conversation into a Markdown file.
 // @author       Aiuanyu
 // @match        https://claude.ai/code/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
 // @license      MIT
+// @history      0.6.0 2026-12-02 - Added local Unified Dashboard (127.0.0.1:18765) archive status detection to show exported/update state on the floating button.
 // @history      0.5.0 2026-11-27 - Automatically convert Obsidian note URLs (obsidian:// and file://.../Obsidian/<vault>/...) to [[wikilinks]] outside frontmatter and code blocks.
 // @history      0.4.2 2026-11-22 - Switched <agent-message> subagent reports from <details> to Obsidian foldable callout (> [!info]-) to prevent unclosed block breakage in Obsidian Live Preview.
 // @history      0.4.1 2026-11-22 - Ignored <synthetic> model tag in assistant headings to prevent Obsidian Live Preview breakage, and formatted synthetic system notices as warning blockquotes.
@@ -20,7 +22,8 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '0.5.0';
+    const SCRIPT_VERSION = '0.6.0';
+    const LOCAL_ARCHIVE_API = 'http://127.0.0.1:18765/api/archive-status';
 
     function addStyles() {
         if (document.getElementById('claude-code-web-to-md-styles')) return;
@@ -35,7 +38,8 @@
                 border-radius: 50%;
                 width: 60px;
                 height: 60px;
-                font-size: 24px;
+                font-size: 20px;
+                font-weight: 700;
                 cursor: pointer;
                 box-shadow: 0 4px 8px rgba(0,0,0,0.2);
                 z-index: 10000;
@@ -46,6 +50,20 @@
             }
             .download-markdown-button:hover {
                 background-color: #185abc;
+            }
+            .download-markdown-button.archive-latest {
+                background-color: #15803d;
+                font-size: 15px;
+            }
+            .download-markdown-button.archive-latest:hover {
+                background-color: #166534;
+            }
+            .download-markdown-button.archive-update {
+                background-color: #d97706;
+                font-size: 15px;
+            }
+            .download-markdown-button.archive-update:hover {
+                background-color: #b45309;
             }
             .download-markdown-button:active {
                 transform: scale(0.95);
@@ -65,6 +83,110 @@
         button.className = "download-markdown-button";
         button.onclick = downloadMarkdown;
         document.body.appendChild(button);
+        scheduleArchiveCheck(true);
+    }
+
+    function queryLocalArchive(params) {
+        return new Promise((resolve) => {
+            if (typeof GM_xmlhttpRequest !== 'function') {
+                resolve(null);
+                return;
+            }
+            const qs = new URLSearchParams(params);
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: `${LOCAL_ARCHIVE_API}?${qs.toString()}`,
+                timeout: 1500,
+                onload: (res) => {
+                    try {
+                        resolve(res.status === 200 ? JSON.parse(res.responseText) : null);
+                    } catch (_) {
+                        resolve(null);
+                    }
+                },
+                onerror: () => resolve(null),
+                ontimeout: () => resolve(null)
+            });
+        });
+    }
+
+    function applyButtonArchiveState(statusInfo) {
+        const button = document.querySelector('.download-markdown-button');
+        if (!button || button.style.pointerEvents === 'none') return;
+        button.classList.remove('archive-latest', 'archive-update');
+        if (!statusInfo || !statusInfo.exists) {
+            button.innerText = 'MD';
+            button.title = 'Download as Markdown';
+            return;
+        }
+        if (statusInfo.status === 'update') {
+            button.classList.add('archive-update');
+            button.innerText = '↻ MD';
+            button.title = `對話有更新（已存：${statusInfo.file} @ ${statusInfo.saved_time}），點擊重新匯出`;
+        } else {
+            button.classList.add('archive-latest');
+            button.innerText = '✓ MD';
+            button.title = `已匯出最新（${statusInfo.file} @ ${statusInfo.saved_time}），點擊可重新匯出`;
+        }
+    }
+
+    let lastCheckedHref = '';
+    let archiveCheckTimer = null;
+
+    async function fetchSessionUpdatedAt(sessionId) {
+        let orgId = localStorage.getItem('lastActiveOrg');
+        if (!orgId) {
+            try {
+                const orgRes = await fetch(`${window.location.origin}/api/organizations`, { credentials: 'include' });
+                if (orgRes.ok) {
+                    const orgs = await orgRes.json();
+                    if (Array.isArray(orgs) && orgs.length > 0) orgId = orgs[0].uuid;
+                }
+            } catch (_) {}
+        }
+        if (!orgId) return '';
+        try {
+            const res = await fetch(`${window.location.origin}/v1/code/sessions/${sessionId}`, {
+                credentials: 'include',
+                headers: { 'anthropic-version': '2023-06-01', 'x-organization-uuid': orgId }
+            });
+            if (res.ok) {
+                const data = await res.json();
+                return data && data.updated_at ? String(data.updated_at) : '';
+            }
+        } catch (_) {}
+        return '';
+    }
+
+    async function syncArchiveBadge(refresh = false) {
+        const sessionId = getSessionId();
+        if (!sessionId) {
+            applyButtonArchiveState(null);
+            return;
+        }
+        const first = await queryLocalArchive({ platform: 'claude', id: sessionId, refresh: refresh ? '1' : '0' });
+        if (!first || !first.archive_configured) return;
+        if (!first.exists) {
+            applyButtonArchiveState(first);
+            return;
+        }
+        const updatedAt = await fetchSessionUpdatedAt(sessionId);
+        if (updatedAt) {
+            const second = await queryLocalArchive({ platform: 'claude', id: sessionId, updated_at: updatedAt, refresh: refresh ? '1' : '0' });
+            if (second) {
+                applyButtonArchiveState(second);
+                return;
+            }
+        }
+        applyButtonArchiveState(first);
+    }
+
+    function scheduleArchiveCheck(immediate = false, refresh = false) {
+        if (archiveCheckTimer) clearTimeout(archiveCheckTimer);
+        archiveCheckTimer = setTimeout(() => {
+            lastCheckedHref = location.href;
+            syncArchiveBadge(refresh);
+        }, immediate ? 400 : 1200);
     }
 
     function cleanTitle(rawTitle) {
@@ -881,8 +1003,15 @@ tags:
                 button.innerText = originalText;
                 button.style.pointerEvents = 'auto';
             }
+            setTimeout(() => syncArchiveBadge(true), 2500);
         }
     }
+
+    setInterval(() => {
+        if (location.href !== lastCheckedHref) {
+            scheduleArchiveCheck(true);
+        }
+    }, 2000);
 
     const observer = new MutationObserver(() => {
         const readySelector = '[data-testid="user-message"], [data-testid="assistant-message"], [data-testid="transcript-row"], [data-testid="transcript-rows"], [data-cds="AssistantMessage"]';

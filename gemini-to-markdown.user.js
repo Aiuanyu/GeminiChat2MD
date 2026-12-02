@@ -1,14 +1,16 @@
 // ==UserScript==
 // @name         Gemini to Markdown
 // @namespace    https://github.com/Aiuanyu/GeminiChat2MD
-// @version      0.20.0
+// @version      0.21.0
 // @description  Converts a Gemini chat conversation into a Markdown file, including support for shared chats, Canvas, Deep Research reports, and interactive web-preview charts.
 // @author       Aiuanyu
 // @match        https://gemini.google.com/app/*
 // @match        https://gemini.google.com/gem/*
 // @match        https://gemini.google.com/share/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
 // @license      MIT
+// @history      0.21.0 2026-12-02 - Added local Unified Dashboard (127.0.0.1:18765) archive status detection to show exported/update state on the floating button.
 // @history      0.20.0 2026-11-28 - Extracted interactive web-preview chart HTML and SVG directly from batchexecute (hNvQHb) responses instead of cross-origin iframe messaging, ensuring 100% reliability across browsers.
 // @history      0.19.1 2026-11-28 - Switched from @grant none to @grant GM_info so Tampermonkey runs in its isolated sandbox and bypasses strict CSP in scf.usercontent.goog preview iframes.
 // @history      0.19.0 2026-11-28 - Supported exporting Gemini web-preview charts/widgets from cross-origin scf.usercontent.goog iframes as standalone HTML and PNG/SVG files with Obsidian embeds/links.
@@ -37,7 +39,8 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '0.20.0';
+    const SCRIPT_VERSION = '0.21.0';
+    const LOCAL_ARCHIVE_API = 'http://127.0.0.1:18765/api/archive-status';
     let latestCanvasMap = new Map();
     let currentTurnIndex = -1;
     let extractedWebPreviews = [];
@@ -96,7 +99,8 @@
         return match ? match[1] : null;
     }
 
-    async function fetchConversationMetadata() {
+    async function fetchConversationMetadata(options = {}) {
+        const maxPages = typeof options.maxPages === 'number' ? options.maxPages : 50;
         const chatId = getChatIdFromPath();
         if (!chatId) return null;
 
@@ -165,7 +169,7 @@
         }
 
         try {
-            for (let page = 0; page < 50; page++) {
+            for (let page = 0; page < maxPages; page++) {
                 const rpcPayload = [convKey, 50, cursor, 1, [1], [4], null, 1];
                 const fReq = JSON.stringify([[["hNvQHb", JSON.stringify(rpcPayload), null, "generic"]]]);
                 const body = new URLSearchParams({
@@ -287,6 +291,20 @@
                 background-color: #185abc;
                 box-shadow: 0 6px 16px rgba(0,0,0,0.3);
             }
+            .download-markdown-button.archive-latest {
+                background-color: #15803d;
+                font-size: 14px;
+            }
+            .download-markdown-button.archive-latest:hover {
+                background-color: #166534;
+            }
+            .download-markdown-button.archive-update {
+                background-color: #d97706;
+                font-size: 14px;
+            }
+            .download-markdown-button.archive-update:hover {
+                background-color: #b45309;
+            }
             .download-markdown-button:disabled {
                 background-color: #5f6368;
                 cursor: wait;
@@ -306,6 +324,92 @@
         button.className = "download-markdown-button";
         button.onclick = () => handleExport(button);
         document.body.appendChild(button);
+        scheduleArchiveCheck(true);
+    }
+
+    function queryLocalArchive(params) {
+        return new Promise((resolve) => {
+            if (typeof GM_xmlhttpRequest !== 'function') {
+                resolve(null);
+                return;
+            }
+            const qs = new URLSearchParams(params);
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: `${LOCAL_ARCHIVE_API}?${qs.toString()}`,
+                timeout: 1500,
+                onload: (res) => {
+                    try {
+                        resolve(res.status === 200 ? JSON.parse(res.responseText) : null);
+                    } catch (_) {
+                        resolve(null);
+                    }
+                },
+                onerror: () => resolve(null),
+                ontimeout: () => resolve(null)
+            });
+        });
+    }
+
+    function applyButtonArchiveState(statusInfo) {
+        const button = document.querySelector('.download-markdown-button');
+        if (!button || button.disabled || isExporting) return;
+        button.classList.remove('archive-latest', 'archive-update');
+        if (!statusInfo || !statusInfo.exists) {
+            button.innerText = 'MD';
+            button.title = '下載為 Markdown（自動載入歷史對話）';
+            return;
+        }
+        if (statusInfo.status === 'update') {
+            button.classList.add('archive-update');
+            button.innerText = '↻ MD';
+            button.title = `對話有更新（已存：${statusInfo.file} @ ${statusInfo.saved_time}），點擊更新匯出`;
+        } else {
+            button.classList.add('archive-latest');
+            button.innerText = '✓ MD';
+            button.title = `已匯出最新（${statusInfo.file} @ ${statusInfo.saved_time}），點擊可重新匯出`;
+        }
+    }
+
+    let lastCheckedHref = '';
+    let archiveCheckTimer = null;
+
+    async function syncArchiveBadge(refresh = false) {
+        const chatId = getChatIdFromPath();
+        if (!chatId) {
+            applyButtonArchiveState(null);
+            return;
+        }
+        const first = await queryLocalArchive({ platform: 'gemini', id: chatId, refresh: refresh ? '1' : '0' });
+        if (!first || !first.archive_configured) return;
+        if (!first.exists) {
+            applyButtonArchiveState(first);
+            return;
+        }
+        try {
+            const meta = await fetchConversationMetadata({ maxPages: 1 });
+            if (meta && meta.updatedAt instanceof Date && !Number.isNaN(meta.updatedAt.getTime())) {
+                const second = await queryLocalArchive({
+                    platform: 'gemini',
+                    id: chatId,
+                    updated_at: meta.updatedAt.toISOString(),
+                    refresh: refresh ? '1' : '0'
+                });
+                if (second) {
+                    applyButtonArchiveState(second);
+                    return;
+                }
+            }
+        } catch (_) {}
+        applyButtonArchiveState(first);
+    }
+
+    function scheduleArchiveCheck(immediate = false, refresh = false) {
+        if (archiveCheckTimer) clearTimeout(archiveCheckTimer);
+        archiveCheckTimer = setTimeout(() => {
+            lastCheckedHref = location.href;
+            syncArchiveBadge(refresh);
+        }, immediate ? 600 : 1400);
     }
 
     function cleanTitle(rawTitle) {
@@ -1403,6 +1507,7 @@ tags:
                 button.innerText = 'MD';
                 button.disabled = false;
                 isExporting = false;
+                syncArchiveBadge(true);
             }, 1800);
         } catch (err) {
             console.error('Gemini to Markdown export error:', err);
@@ -1412,9 +1517,16 @@ tags:
                 button.innerText = 'MD';
                 button.disabled = false;
                 isExporting = false;
+                syncArchiveBadge(true);
             }, 2000);
         }
     }
+
+    setInterval(() => {
+        if (location.href !== lastCheckedHref) {
+            scheduleArchiveCheck(true);
+        }
+    }, 2000);
 
     // Run the script
     const observer = new MutationObserver((mutations, obs) => {
