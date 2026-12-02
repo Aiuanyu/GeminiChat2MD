@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini to Markdown
 // @namespace    https://github.com/Aiuanyu/GeminiChat2MD
-// @version      0.21.0
+// @version      0.22.0
 // @description  Converts a Gemini chat conversation into a Markdown file, including support for shared chats, Canvas, Deep Research reports, and interactive web-preview charts.
 // @author       Aiuanyu
 // @match        https://gemini.google.com/app/*
@@ -10,6 +10,7 @@
 // @grant        GM_xmlhttpRequest
 // @connect      127.0.0.1
 // @license      MIT
+// @history      0.22.0 2026-12-03 - Converted Gemini <timeline> components into structured Markdown tables (with list fallback for complex blocks).
 // @history      0.21.0 2026-12-02 - Added local Unified Dashboard (127.0.0.1:18765) archive status detection to show exported/update state on the floating button.
 // @history      0.20.0 2026-11-28 - Extracted interactive web-preview chart HTML and SVG directly from batchexecute (hNvQHb) responses instead of cross-origin iframe messaging, ensuring 100% reliability across browsers.
 // @history      0.19.1 2026-11-28 - Switched from @grant none to @grant GM_info so Tampermonkey runs in its isolated sandbox and bypasses strict CSP in scf.usercontent.goog preview iframes.
@@ -39,7 +40,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '0.21.0';
+    const SCRIPT_VERSION = '0.22.0';
     const LOCAL_ARCHIVE_API = 'http://127.0.0.1:18765/api/archive-status';
     let latestCanvasMap = new Map();
     let currentTurnIndex = -1;
@@ -692,6 +693,8 @@
                 return parseCodeBlock(node);
             case 'table':
                 return parseTable(node);
+            case 'timeline':
+                return parseTimeline(node);
             case 'div':
             case 'span':
             case 'message-content':
@@ -751,6 +754,95 @@
             while (cells.length < headerCells.length) {
                 cells.push('');
             }
+            markdown += `| ${cells.join(' | ')} |\n`;
+        });
+
+        return markdown + '\n';
+    }
+
+    function parseTimeline(timelineElement) {
+        const events = Array.from(timelineElement.querySelectorAll('.timeline-event'));
+        if (events.length === 0) {
+            let fallback = '';
+            timelineElement.childNodes.forEach(child => {
+                fallback += parseNode(child);
+            });
+            return fallback;
+        }
+
+        const extractChildrenMd = (el) => {
+            if (!el) return '';
+            let md = '';
+            el.childNodes.forEach(child => {
+                md += parseNode(child);
+            });
+            return md.trim();
+        };
+
+        const items = events.map(ev => {
+            const titleEl = ev.querySelector('.timeline-title');
+            const timeEl = ev.querySelector('.timeline-time-label');
+            const descEl = ev.querySelector('.timeline-description');
+            const hasComplexBlock = !!(descEl && descEl.querySelector('pre, code-block, ul, ol, table, blockquote'));
+            return {
+                time: extractChildrenMd(timeEl),
+                title: extractChildrenMd(titleEl),
+                desc: extractChildrenMd(descEl),
+                hasComplexBlock
+            };
+        }).filter(item => item.time || item.title || item.desc);
+
+        if (items.length === 0) return '';
+
+        const hasComplex = items.some(item => item.hasComplexBlock);
+        if (hasComplex) {
+            const listItems = items.map(item => {
+                const headerParts = [];
+                if (item.time) headerParts.push(item.time);
+                if (item.title) headerParts.push(item.title);
+                const headerText = headerParts.join(' — ');
+                const headerLine = headerText
+                    ? `- ${headerText.includes('**') ? headerText : `**${headerText}**`}`
+                    : '-';
+                if (!item.desc) return headerLine;
+                const indentedDesc = item.desc
+                    .split('\n')
+                    .map(line => (line.trim() ? `    ${line}` : ''))
+                    .join('\n')
+                    .replace(/\n{3,}/g, '\n\n');
+                return `${headerLine}\n\n${indentedDesc}`;
+            });
+            return `\n\n${listItems.join('\n\n')}\n\n`;
+        }
+
+        const cleanCell = (text) => text
+            .replace(/\r?\n+/g, ' ')
+            .replace(/\s{2,}/g, ' ')
+            .replace(/\|/g, '\\|')
+            .trim();
+
+        const hasTime = items.some(item => item.time);
+        const hasTitle = items.some(item => item.title);
+        const hasDesc = items.some(item => item.desc);
+
+        const headers = [];
+        if (hasTime) headers.push('時間');
+        if (hasTitle) headers.push('事件');
+        if (hasDesc) headers.push('說明');
+        if (headers.length === 0) return '';
+
+        let markdown = '\n\n';
+        markdown += `| ${headers.join(' | ')} |\n`;
+        markdown += `| ${headers.map(() => '---').join(' | ')} |\n`;
+
+        items.forEach(item => {
+            const cells = [];
+            if (hasTime) cells.push(cleanCell(item.time));
+            if (hasTitle) {
+                const t = cleanCell(item.title);
+                cells.push(t ? (t.includes('**') ? t : `**${t}**`) : '');
+            }
+            if (hasDesc) cells.push(cleanCell(item.desc));
             markdown += `| ${cells.join(' | ')} |\n`;
         });
 
