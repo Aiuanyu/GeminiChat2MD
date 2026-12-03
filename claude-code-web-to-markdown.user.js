@@ -1,13 +1,15 @@
 // ==UserScript==
 // @name         Claude Code Web to Markdown
 // @namespace    https://github.com/Aiuanyu/GeminiChat2MD
-// @version      0.6.1
+// @version      0.7.1
 // @description  Converts a Claude Code Web chat conversation into a Markdown file.
 // @author       Aiuanyu
 // @match        https://claude.ai/code/*
 // @grant        GM_xmlhttpRequest
 // @connect      127.0.0.1
 // @license      MIT
+// @history      0.7.1 2026-12-03 - Convert Claude Code @path file references to Obsidian [[wikilinks]] (.md) or Markdown links outside code blocks.
+// @history      0.7.0 2026-12-03 - Export numbered task checklists (mcp__ccd_turn__update_plan / TodoWrite) anchored under the corresponding Claude turn.
 // @history      0.6.1 2026-12-03 - Show Skill name in Skill tool summary and omit injected SKILL.md body from synthetic user events.
 // @history      0.6.0 2026-12-02 - Added local Unified Dashboard (127.0.0.1:18765) archive status detection to show exported/update state on the floating button.
 // @history      0.5.0 2026-11-27 - Automatically convert Obsidian note URLs (obsidian:// and file://.../Obsidian/<vault>/...) to [[wikilinks]] outside frontmatter and code blocks.
@@ -23,7 +25,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '0.6.1';
+    const SCRIPT_VERSION = '0.7.1';
     const LOCAL_ARCHIVE_API = 'http://127.0.0.1:18765/api/archive-status';
 
     function addStyles() {
@@ -591,6 +593,136 @@
         return `> 📋 **Task ${status}**${idPart}${summaryPart}${statsPart}`;
     }
 
+    function extractTaskSegmentsFromEvents(events) {
+        const toolResultTextMap = new Map();
+        events.forEach(ev => {
+            if (!ev || ev.event_type !== 'user' || (ev.payload && ev.payload.parent_tool_use_id)) return;
+            const content = ev.payload && ev.payload.message && ev.payload.message.content;
+            if (!Array.isArray(content)) return;
+            content.forEach(b => {
+                if (b && b.type === 'tool_result' && b.tool_use_id) {
+                    let txt = '';
+                    if (typeof b.content === 'string') {
+                        txt = b.content;
+                    } else if (Array.isArray(b.content)) {
+                        txt = b.content.map(c => (c && typeof c.text === 'string' ? c.text : '')).join('\n');
+                    }
+                    if (txt) toolResultTextMap.set(b.tool_use_id, txt);
+                }
+            });
+        });
+
+        const segments = [];
+        let prevTitles = new Set();
+
+        function pushOrUpdateSegment(items, evIdx) {
+            if (!items || items.length === 0) return;
+            const currTitles = new Set(items.map(it => it.title));
+            if (segments.length === 0) {
+                segments.push({ items, lastEventIdx: evIdx });
+            } else {
+                let overlap = 0;
+                currTitles.forEach(t => {
+                    if (prevTitles.has(t)) overlap++;
+                });
+                const minLen = Math.min(prevTitles.size, currTitles.size);
+                if (minLen > 0 && (overlap / minLen) < 0.5) {
+                    segments.push({ items, lastEventIdx: evIdx });
+                } else {
+                    segments[segments.length - 1] = { items, lastEventIdx: evIdx };
+                }
+            }
+            prevTitles = currTitles;
+        }
+
+        events.forEach((ev, evIdx) => {
+            if (!ev || ev.event_type !== 'assistant') return;
+            if (ev.payload && ev.payload.parent_tool_use_id) return;
+            const content = ev.payload && ev.payload.message && ev.payload.message.content;
+            if (!Array.isArray(content)) return;
+
+            content.forEach(block => {
+                if (!block || block.type !== 'tool_use') return;
+                const input = block.input || {};
+                if (block.name === 'mcp__ccd_turn__update_plan') {
+                    if (Array.isArray(input.items)) {
+                        const parsed = input.items
+                            .filter(it => it && typeof it === 'object' && String(it.content || it.title || '').trim())
+                            .map(it => ({
+                                title: String(it.content || it.title || '').trim(),
+                                status: String(it.status || 'pending').trim().toLowerCase()
+                            }));
+                        pushOrUpdateSegment(parsed, evIdx);
+                    } else if (input.advance === true && segments.length > 0) {
+                        const seg = segments[segments.length - 1];
+                        const items = seg.items.map(it => ({ ...it }));
+                        const resultTxt = block.id ? (toolResultTextMap.get(block.id) || '') : '';
+                        const stepMatch = resultTxt.match(/step\s+(\d+)\s+of\s+(\d+)\s+is\s+in\s+progress/i);
+                        if (stepMatch && Number(stepMatch[2]) === items.length) {
+                            const activeIdx = Number(stepMatch[1]) - 1;
+                            items.forEach((it, i) => {
+                                if (i < activeIdx) it.status = 'completed';
+                                else if (i === activeIdx) it.status = 'in_progress';
+                                else it.status = 'pending';
+                            });
+                        } else {
+                            const curIdx = items.findIndex(it => it.status === 'in_progress');
+                            if (curIdx >= 0) {
+                                items[curIdx].status = 'completed';
+                                if (curIdx + 1 < items.length) items[curIdx + 1].status = 'in_progress';
+                            } else {
+                                const nextIdx = items.findIndex(it => it.status === 'pending');
+                                if (nextIdx >= 0) items[nextIdx].status = 'in_progress';
+                            }
+                        }
+                        seg.items = items;
+                        seg.lastEventIdx = evIdx;
+                    }
+                } else if (block.name === 'TodoWrite' && Array.isArray(input.todos)) {
+                    const parsed = input.todos
+                        .filter(it => it && typeof it === 'object' && String(it.content || it.activeForm || '').trim())
+                        .map(it => ({
+                            title: String(it.content || it.activeForm || '').trim(),
+                            status: String(it.status || 'pending').trim().toLowerCase()
+                        }));
+                    pushOrUpdateSegment(parsed, evIdx);
+                }
+            });
+        });
+
+        return segments.map((seg, i) => ({
+            seq: i + 1,
+            items: seg.items,
+            lastEventIdx: seg.lastEventIdx
+        }));
+    }
+
+    function formatTaskSegmentsMarkdown(segments, headingLevel = '###') {
+        if (!segments || segments.length === 0) return '';
+        const statusBox = {
+            completed: 'x',
+            done: 'x',
+            in_progress: '/',
+            pending: ' '
+        };
+        const out = [];
+        segments.forEach(seg => {
+            out.push(`${headingLevel} 📋 任務清單 ${seg.seq}`);
+            out.push('');
+            seg.items.forEach(item => {
+                const box = Object.prototype.hasOwnProperty.call(statusBox, item.status)
+                    ? statusBox[item.status]
+                    : ' ';
+                const suffix = (!Object.prototype.hasOwnProperty.call(statusBox, item.status) && item.status)
+                    ? ` *(${item.status})*`
+                    : '';
+                out.push(`- [${box}] ${item.title}${suffix}`);
+            });
+            out.push('');
+        });
+        return out.join('\n').trim();
+    }
+
     function formatCodeSessionAPI(sessionData, events) {
         const rawTitle = (sessionData && sessionData.title) ? cleanTitle(sessionData.title) : '';
         const title = rawTitle || getTitle();
@@ -641,26 +773,38 @@ tags:
             }
         });
 
+        const taskSegments = extractTaskSegmentsFromEvents(events);
+
         let userCount = 0;
         let claudeCount = 0;
         let pendingParts = [];
         let pendingModel = '';
         let pendingTimestamp = '';
+        let pendingEventIndices = new Set();
 
         function flushClaude() {
-            if (pendingParts.length === 0) return;
+            if (pendingParts.length === 0) {
+                pendingEventIndices.clear();
+                return;
+            }
             claudeCount++;
             const rawModel = (pendingModel || sessionModel || '').replace(/[<>]/g, '').trim();
             const modelMeta = rawModel && rawModel !== 'synthetic' ? ` (${rawModel})` : '';
             const supLine = pendingTimestamp ? `\n<sup>${pendingTimestamp}</sup>` : '';
+            const turnSegments = taskSegments.filter(seg => pendingEventIndices.has(seg.lastEventIdx));
+            if (turnSegments.length > 0) {
+                const checklistMd = formatTaskSegmentsMarkdown(turnSegments, '###');
+                if (checklistMd) pendingParts.push(checklistMd);
+            }
             const fullText = pendingParts.join('\n\n').trim();
             markdown += `## 🤖 Claude ${claudeCount}${modelMeta}${supLine}\n\n${demoteHeadings(fullText)}\n\n`;
             pendingParts = [];
             pendingModel = '';
             pendingTimestamp = '';
+            pendingEventIndices.clear();
         }
 
-        events.forEach(ev => {
+        events.forEach((ev, evIdx) => {
             if (ev.payload && ev.payload.parent_tool_use_id) {
                 return;
             }
@@ -671,11 +815,13 @@ tags:
                 const evTs = formatSupUtc8Timestamp(ev.created_at || (ev.payload && ev.payload.timestamp));
                 if (originKind === 'peer' || /<agent-message\b/i.test(userText)) {
                     if (evTs && !pendingTimestamp) pendingTimestamp = evTs;
+                    pendingEventIndices.add(evIdx);
                     pendingParts.push(formatAgentMessageBlock(ev, userText));
                     return;
                 }
                 if (originKind === 'task-notification' || /<task-notification>/i.test(userText)) {
                     if (evTs && !pendingTimestamp) pendingTimestamp = evTs;
+                    pendingEventIndices.add(evIdx);
                     pendingParts.push(formatTaskNotificationBlock(userText));
                     return;
                 }
@@ -684,6 +830,7 @@ tags:
                         return;
                     }
                     if (evTs && !pendingTimestamp) pendingTimestamp = evTs;
+                    pendingEventIndices.add(evIdx);
                     pendingParts.push(`\`\`\`text\n${userText.replace(/```/g, '\\`\\`\\`')}\n\`\`\``);
                     return;
                 }
@@ -705,6 +852,7 @@ tags:
                 if (evTs) {
                     pendingTimestamp = evTs;
                 }
+                pendingEventIndices.add(evIdx);
                 const content = msg.content;
                 if (typeof content === 'string' && content.trim()) {
                     pendingParts.push(isSyntheticModel ? `> ⚠️ ${content.trim()}` : content.trim());
@@ -908,8 +1056,26 @@ tags:
         });
     }
 
+    function convertFileRefsInParagraph(para) {
+        if (!para.includes('@')) return para;
+        const scanRe = /\\[^\n]|(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)|\[[^\[\]\n]*\]\([^)\n]+\)|(^|[\s(「（\[【])@((?:[A-Za-z0-9._\-\u4e00-\u9fff]+\/)+[A-Za-z0-9._\-\u4e00-\u9fff]+(?:\.[A-Za-z0-9]+)?|[A-Za-z0-9._\-\u4e00-\u9fff]+\.(?:md|txt|json|js|ts|jsx|tsx|py|css|html|yml|yaml|sh|csv|pdf|docx))(?:#([A-Za-z0-9._\-\u4e00-\u9fff]+))?/g;
+        return para.replace(scanRe, (full, codeTicks, _codeBody, prefix, filePath, frag) => {
+            if (codeTicks !== undefined || filePath === undefined) return full;
+            const cleanPath = filePath.replace(/^\/+/, '');
+            if (!cleanPath) return full;
+            const isMd = cleanPath.toLowerCase().endsWith('.md');
+            const fragPart = (frag && !/^L\d+(?:-L?\d+)?$/.test(frag)) ? `#${frag}` : '';
+            if (isMd) {
+                const target = cleanPath.slice(0, -3);
+                return `${prefix}[[${target}${fragPart}]]`;
+            }
+            const linkTarget = frag ? `${cleanPath}#${frag}` : cleanPath;
+            return `${prefix}[${cleanPath}](${linkTarget})`;
+        });
+    }
+
     function convertObsidianLinks(markdown) {
-        if (!markdown || (!markdown.includes('file://') && !markdown.includes('obsidian://'))) {
+        if (!markdown || (!markdown.includes('file://') && !markdown.includes('obsidian://') && !markdown.includes('@'))) {
             return markdown;
         }
         let prefix = '';
@@ -932,7 +1098,13 @@ tags:
             plainBuf = [];
             const parts = chunk.split(/(\n[ \t]*\n)/);
             for (let i = 0; i < parts.length; i++) {
-                out.push(i % 2 === 0 && parts[i] ? convertObsidianLinksInParagraph(parts[i]) : parts[i]);
+                if (i % 2 === 0 && parts[i]) {
+                    let converted = convertObsidianLinksInParagraph(parts[i]);
+                    converted = convertFileRefsInParagraph(converted);
+                    out.push(converted);
+                } else {
+                    out.push(parts[i]);
+                }
             }
         };
 
