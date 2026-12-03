@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Claude Code Web to Markdown
 // @namespace    https://github.com/Aiuanyu/GeminiChat2MD
-// @version      0.6.0
+// @version      0.6.1
 // @description  Converts a Claude Code Web chat conversation into a Markdown file.
 // @author       Aiuanyu
 // @match        https://claude.ai/code/*
 // @grant        GM_xmlhttpRequest
 // @connect      127.0.0.1
 // @license      MIT
+// @history      0.6.1 2026-12-03 - Show Skill name in Skill tool summary and omit injected SKILL.md body from synthetic user events.
 // @history      0.6.0 2026-12-02 - Added local Unified Dashboard (127.0.0.1:18765) archive status detection to show exported/update state on the floating button.
 // @history      0.5.0 2026-11-27 - Automatically convert Obsidian note URLs (obsidian:// and file://.../Obsidian/<vault>/...) to [[wikilinks]] outside frontmatter and code blocks.
 // @history      0.4.2 2026-11-22 - Switched <agent-message> subagent reports from <details> to Obsidian foldable callout (> [!info]-) to prevent unclosed block breakage in Obsidian Live Preview.
@@ -22,7 +23,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '0.6.0';
+    const SCRIPT_VERSION = '0.6.1';
     const LOCAL_ARCHIVE_API = 'http://127.0.0.1:18765/api/archive-status';
 
     function addStyles() {
@@ -522,6 +523,14 @@
             const metaStr = meta ? ` (${meta})` : '';
             return desc ? `> 🤖 **Agent** \`${desc}\`${metaStr}` : `> 🤖 **Agent**${metaStr}`;
         }
+        if (name === 'Skill') {
+            const skillName = typeof input.skill === 'string' ? input.skill.trim() : '';
+            const skillArgs = typeof input.args === 'string' ? input.args.trim() : '';
+            if (skillName) {
+                return skillArgs ? `> ⚙️ **Skill** \`${skillName}\` \`${skillArgs}\`` : `> ⚙️ **Skill** \`${skillName}\``;
+            }
+            return `> ⚙️ **Skill**`;
+        }
         const target = input.file_path || input.path || input.description || input.pattern || input.query || input.url || input.to || input.recipient || '';
         if (typeof target === 'string' && target.trim()) {
             return `> ⚙️ **${name}** \`${target.trim()}\``;
@@ -671,6 +680,9 @@ tags:
                     return;
                 }
                 if (ev.payload && ev.payload.isSynthetic) {
+                    if (/^Base directory for this skill:/i.test(userText)) {
+                        return;
+                    }
                     if (evTs && !pendingTimestamp) pendingTimestamp = evTs;
                     pendingParts.push(`\`\`\`text\n${userText.replace(/```/g, '\\`\\`\\`')}\n\`\`\``);
                     return;
