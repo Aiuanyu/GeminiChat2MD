@@ -1,15 +1,17 @@
 // ==UserScript==
 // @name         Gemini to Markdown
 // @namespace    https://github.com/Aiuanyu/GeminiChat2MD
-// @version      0.22.0
+// @version      0.22.1
 // @description  Converts a Gemini chat conversation into a Markdown file, including support for shared chats, Canvas, Deep Research reports, and interactive web-preview charts.
 // @author       Aiuanyu
 // @match        https://gemini.google.com/app/*
 // @match        https://gemini.google.com/gem/*
 // @match        https://gemini.google.com/share/*
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      127.0.0.1
 // @license      MIT
+// @history      0.22.1 2026-12-04 - Fixed batchexecute metadata extraction regression when running in sandboxed @grant mode by reading WIZ_global_data via unsafeWindow.
 // @history      0.22.0 2026-12-03 - Converted Gemini <timeline> components into structured Markdown tables (with list fallback for complex blocks).
 // @history      0.21.0 2026-12-02 - Added local Unified Dashboard (127.0.0.1:18765) archive status detection to show exported/update state on the floating button.
 // @history      0.20.0 2026-11-28 - Extracted interactive web-preview chart HTML and SVG directly from batchexecute (hNvQHb) responses instead of cross-origin iframe messaging, ensuring 100% reliability across browsers.
@@ -40,7 +42,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = '0.22.0';
+    const SCRIPT_VERSION = '0.22.1';
     const LOCAL_ARCHIVE_API = 'http://127.0.0.1:18765/api/archive-status';
     let latestCanvasMap = new Map();
     let currentTurnIndex = -1;
@@ -105,7 +107,10 @@
         const chatId = getChatIdFromPath();
         if (!chatId) return null;
 
-        const wiz = (typeof window.wrappedJSObject !== 'undefined' && window.wrappedJSObject && window.wrappedJSObject.WIZ_global_data)
+        const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
+        const wiz = (pageWin.wrappedJSObject && pageWin.wrappedJSObject.WIZ_global_data)
+            || pageWin.WIZ_global_data
+            || (window.wrappedJSObject && window.wrappedJSObject.WIZ_global_data)
             || window.WIZ_global_data;
         if (!wiz || !wiz.SNlM0e) return null;
 
