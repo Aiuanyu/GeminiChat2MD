@@ -19,4 +19,5 @@ If an issue title contains:
 - `[GitHub]`, modify `github-pr-to-markdown.user.js`.
 - `[Grok]`, modify `grok-to-markdown.user.js`.
 - `[ChatGPT]`, modify `chatgpt-to-markdown.user.js`.
+- `[Muse]`, modify `muse-to-markdown.user.js`.
 - `[All]`, check all userscripts for required changes.
